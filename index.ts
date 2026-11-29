@@ -37,6 +37,35 @@ import { RealFSProvider, VM } from "@earendil-works/gondolin";
 
 const GUEST_WORKSPACE = "/workspace";
 
+/**
+ * gondolin < 0.14.0 has a boot race: its fuse-mount probe is sent to the guest
+ * before sandboxd opens the virtio port, QEMU drops the frame, the guest logs
+ * "invalid exec_request: EndOfBuffer" and the host waits on a reply forever.
+ * Every tool call then hangs with no error. We require >= 0.14.0 and probe the
+ * guest ourselves so any such failure surfaces as a real error at startup.
+ */
+const MIN_GONDOLIN = "0.14.0";
+
+const BOOT_TIMEOUT_MS = Number(process.env.GONDOLIN_BOOT_TIMEOUT_MS ?? 120_000);
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+async function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      p,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms / 1000}s`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Path helpers
 // ---------------------------------------------------------------------------
@@ -207,13 +236,42 @@ export default function (pi: ExtensionAPI) {
         ctx.ui.theme.fg("accent", `Gondolin: starting (mount ${GUEST_WORKSPACE})`),
       );
 
-      const created = await VM.create({
-        vfs: {
-          mounts: {
-            [GUEST_WORKSPACE]: new RealFSProvider(localCwd),
+      const created = await withTimeout(
+        VM.create({
+          vfs: {
+            mounts: {
+              [GUEST_WORKSPACE]: new RealFSProvider(localCwd),
+            },
           },
-        },
-      });
+        }),
+        BOOT_TIMEOUT_MS,
+        "Gondolin VM boot",
+      );
+
+      // Prove the host<->guest exec channel actually works, so a broken VM is a
+      // loud startup error rather than every tool call hanging until timeout.
+      try {
+        const probe = await withTimeout(
+          created.exec(["/bin/sh", "-lc", "echo gondolin-probe-ok"], {
+            cwd: GUEST_WORKSPACE,
+          }),
+          BOOT_TIMEOUT_MS,
+          "Gondolin guest exec probe",
+        );
+        if (!probe.ok || !probe.stdout.includes("gondolin-probe-ok")) {
+          throw new Error(`probe returned exit=${probe.exitCode} stdout=${JSON.stringify(probe.stdout)}`);
+        }
+      } catch (err) {
+        await created.close().catch(() => {});
+        vmStarting = null;
+        throw new Error(
+          `Gondolin VM booted but is unusable: ${(err as Error).message}\n` +
+            `Check: (1) qemu-system-x86_64 is installed, (2) /dev/kvm is accessible, ` +
+            `(3) @earendil-works/gondolin is >= ${MIN_GONDOLIN} ` +
+            `(older versions deadlock every exec call at boot).\n` +
+            `Run with GONDOLIN_DEBUG=all for guest console output.`,
+        );
+      }
 
       vm = created;
 
@@ -227,7 +285,12 @@ export default function (pi: ExtensionAPI) {
       );
 
       return created;
-    })();
+    })().catch((err) => {
+      // Allow a later tool call to retry instead of replaying a stale rejection
+      vmStarting = null;
+      vm = null;
+      throw err;
+    });
 
     return vmStarting;
   }
